@@ -230,6 +230,75 @@ class HybridRetrieverLexicalTest {
         }
     }
 
+    @Test
+    fun laterDocumentIsNotCrowdedOutByFirstIngestedDocument() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(
+            ApplicationProvider.getApplicationContext(),
+            AnvitDatabase::class.java
+        ).allowMainThreadQueries().build()
+
+        try {
+            val dao = db.documentDao()
+            dao.insertDocument(DocumentEntity(id = "a", fileName = "pocket-guide.pdf", filePath = "", pageCount = 1, chunkCount = 400, status = "READY"))
+            dao.insertDocument(DocumentEntity(id = "b", fileName = "who-manual.pdf", filePath = "", pageCount = 1, chunkCount = 3, status = "READY"))
+            // First document: many generic chunks matching "management" (more than the old candidate cap).
+            val generic = (0 until 400).map {
+                ChunkEntity(id = "a$it", docId = "a", fileName = "pocket-guide.pdf", chunkIndex = it,
+                    content = "General management of the patient and management plan $it", embedding = null)
+            }
+            // Second document: the real answer.
+            val target = listOf(
+                ChunkEntity(id = "b0", docId = "b", fileName = "who-manual.pdf", chunkIndex = 0,
+                    content = "Management of shock: give IV fluids and treat the cause of shock", embedding = null),
+                ChunkEntity(id = "b1", docId = "b", fileName = "who-manual.pdf", chunkIndex = 1,
+                    content = "Signs of shock include fast pulse and cold skin", embedding = null)
+            )
+            dao.insertChunks(generic + target)
+            dao.rebuildChunksFts()
+
+            val retriever = HybridRetriever(dao, NoopEmbeddingService)
+            val results = retriever.retrieve("Explain the management of shock", maxResults = 5)
+
+            assertTrue(results.any { it.docId == "b" }, "WHO manual must be represented: ${'$'}results")
+            assertEquals("b", results.first().docId)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun singleDocumentCannotTakeAllSlotsWhenOtherDocumentsMatch() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(
+            ApplicationProvider.getApplicationContext(),
+            AnvitDatabase::class.java
+        ).allowMainThreadQueries().build()
+
+        try {
+            val dao = db.documentDao()
+            dao.insertDocument(DocumentEntity(id = "a", fileName = "a.pdf", filePath = "", pageCount = 1, chunkCount = 10, status = "READY"))
+            dao.insertDocument(DocumentEntity(id = "b", fileName = "b.pdf", filePath = "", pageCount = 1, chunkCount = 2, status = "READY"))
+            val a = (0 until 10).map {
+                ChunkEntity(id = "a$it", docId = "a", fileName = "a.pdf", chunkIndex = it,
+                    content = "shock treatment protocol detailed shock note $it", embedding = null)
+            }
+            val b = (0 until 2).map {
+                ChunkEntity(id = "b$it", docId = "b", fileName = "b.pdf", chunkIndex = it,
+                    content = "shock treatment overview $it", embedding = null)
+            }
+            dao.insertChunks(a + b)
+            dao.rebuildChunksFts()
+
+            val results = HybridRetriever(dao, NoopEmbeddingService)
+                .retrieve("shock treatment", maxResults = 5, mode = RetrievalMode.BM25)
+                .filter { it.retrievalSource == "lexical" }
+
+            assertTrue(results.any { it.docId == "b" })
+            assertTrue(results.count { it.docId == "a" } <= 3)
+        } finally {
+            db.close()
+        }
+    }
+
     private object NoopEmbeddingService : EmbeddingService {
         override suspend fun generateEmbedding(text: String): FloatArray? = null
         override suspend fun initialize(): Boolean = true

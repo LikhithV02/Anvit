@@ -69,6 +69,10 @@ interface DocumentDao {
     @Query("SELECT * FROM chunks WHERE sectionId = :sectionId ORDER BY chunkIndex ASC")
     suspend fun getChunksForSection(sectionId: String): List<ChunkEntity>
 
+    // Diagnostics: per-document chunk and missing-embedding counts
+    @Query("SELECT docId AS docId, fileName AS fileName, COUNT(*) AS total, SUM(CASE WHEN embedding IS NULL THEN 1 ELSE 0 END) AS missingEmbeddings FROM chunks GROUP BY docId, fileName")
+    suspend fun getChunkEmbeddingStats(): List<ChunkEmbeddingStat>
+
     // FTS search — global
     @Query("SELECT c.* FROM chunks c INNER JOIN chunks_fts fts ON c.rowid = fts.rowid WHERE chunks_fts MATCH :query LIMIT :limit")
     suspend fun searchChunksFts(query: String, limit: Int): List<ChunkEntity>
@@ -77,3 +81,10 @@ interface DocumentDao {
     @Query("SELECT c.* FROM chunks c INNER JOIN chunks_fts fts ON c.rowid = fts.rowid WHERE chunks_fts MATCH :query AND c.collectionId = :collectionId LIMIT :limit")
     suspend fun searchChunksFtsForCollection(query: String, collectionId: String, limit: Int): List<ChunkEntity>
 }
+
+data class ChunkEmbeddingStat(
+    val docId: String,
+    val fileName: String,
+    val total: Int,
+    val missingEmbeddings: Int
+)

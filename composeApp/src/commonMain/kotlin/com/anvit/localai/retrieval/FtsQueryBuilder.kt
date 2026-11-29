@@ -14,7 +14,10 @@ object FtsQueryBuilder {
         "for", "from", "had", "has", "have", "how", "i", "in", "is", "it", "its",
         "me", "of", "on", "or", "should", "show", "than", "that", "the", "their",
         "these", "this", "to", "was", "were", "what", "when", "where", "which",
-        "who", "with", "would", "you", "your"
+        "who", "with", "would", "you", "your",
+        // instruction verbs / filler that otherwise OR-match nearly every chunk
+        "about", "describe", "explain", "give", "list", "please", "summarize", "summarise",
+        "tell", "us", "my", "we", "could", "will", "much", "many", "some", "any"
     )
 
     fun build(query: String, maxTerms: Int = 12): String {
