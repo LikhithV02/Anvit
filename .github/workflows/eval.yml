@@ -34,7 +34,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
 
       - name: Run eval
-        run: ./gradlew :composeApp:runEval
+        run: ./gradlew :composeApp:runGeminiBaselineEval
 
       - name: Upload eval reports
         if: always()

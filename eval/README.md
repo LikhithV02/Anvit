@@ -88,10 +88,11 @@ export GEMINI_API_KEY="your_api_key_here"
 
 ## Running Cloud-Backed JVM Evaluation
 
-Use the Android Studio JBR on this machine if Gradle cannot find Java:
+On macOS, `./gradlew` automatically uses the Android Studio JBR when it is
+installed. Elsewhere (Linux, CI), point `JAVA_HOME` at any JDK 21:
 
 ```bash
-export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
+export JAVA_HOME="/path/to/jdk-21"
 ```
 
 Run the Gemini baseline. This uses Gemini for pipeline generation/embeddings and
