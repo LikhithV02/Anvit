@@ -121,6 +121,7 @@ class AgenticPromptBudgetTest {
         override suspend fun insertChunk(chunk: ChunkEntity) = Unit
         override suspend fun insertChunks(chunks: List<ChunkEntity>) = Unit
         override suspend fun rebuildChunksFts() = Unit
+        override suspend fun getChunkEmbeddingStats(): List<com.anvit.localai.data.db.ChunkEmbeddingStat> = emptyList()
         override suspend fun getChunksForDocument(docId: String): List<ChunkEntity> = emptyList()
         override suspend fun getAllChunks(): List<ChunkEntity> = emptyList()
         override suspend fun getChunksForCollection(collectionId: String): List<ChunkEntity> = emptyList()

@@ -1,6 +1,7 @@
 package com.anvit.localai.agentic
 
 import com.anvit.localai.inference.InferenceService
+import com.anvit.localai.retrieval.FtsQueryBuilder
 
 /**
  * Decomposes complex queries into sub-queries for multi-hop retrieval.
@@ -16,7 +17,8 @@ You decompose complex questions into simpler sub-questions for document retrieva
 Output ONLY a JSON array of sub-question strings. No explanation, no markdown.
 Example output: ["sub-question 1", "sub-question 2", "sub-question 3"]
 Keep sub-questions concise and focused. Maximum $MAX_SUB_QUERIES sub-questions.
-Preserve exact company names, segment names, table labels, metrics, quarters, years, and numbers from the original query.
+Every sub-question MUST repeat the key subject terms of the original query (e.g. the medical condition, drug, procedure, company, metric) so it can be searched on its own.
+Preserve exact names, technical terms, table labels, metrics, quarters, years, and numbers from the original query.
 For table questions, create focused sub-queries that include the exact row/column labels.
 If the query is simple, output a single-element array: ["original query"]
         """.trimIndent()
@@ -39,9 +41,12 @@ If the query is simple, output a single-element array: ["original query"]
 
     private fun includeOriginalFallback(items: List<String>, original: String): List<String> {
         val normalizedOriginal = original.trim()
+        val originalTerms = FtsQueryBuilder.terms(original).toSet()
         val deduped = items
             .map { it.trim().removeSurrounding("\"") }
             .filter { it.isNotBlank() }
+            // Drop fragments that lost every content term of the original question.
+            .filter { originalTerms.isEmpty() || FtsQueryBuilder.terms(it).any { t -> t in originalTerms } }
             .distinctBy { it.lowercase() }
         return if (deduped.any { it.equals(normalizedOriginal, ignoreCase = true) }) {
             deduped.take(MAX_SUB_QUERIES)

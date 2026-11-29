@@ -28,6 +28,11 @@ class HybridRetriever(
         private const val TABLE_LEXICAL_WEIGHT = 0.55f
         private const val MAX_GROUP_EXPANSION_CHUNKS = 3
         private const val MAX_OCR_RELATION_EXPANSION_CHUNKS = 4
+        // FTS4 cannot rank results, so fetch enough candidates that insertion order
+        // (first-ingested document) cannot crowd out later documents before scoring.
+        private const val MIN_LEXICAL_CANDIDATES = 5000
+        // Max share of the final top-k a single document may take while others have hits.
+        private const val MAX_SINGLE_DOC_SHARE = 0.6f
     }
 
     suspend fun retrieve(
@@ -47,6 +52,7 @@ class HybridRetriever(
             try {
                 val vectorResults = retrieveVector(query, maxResults * 4, collectionId)
                 val bm25Results   = retrieveLexical(query, maxResults * 4, collectionId)
+                logRetrievalDiagnostics(vectorResults, bm25Results)
                 if (vectorResults.isEmpty() && bm25Results.isEmpty()) return@withContext emptyList()
                 if (vectorResults.isEmpty()) return@withContext expandOcrRelations(expandGroups(bm25Results.take(maxResults)))
                 if (bm25Results.isEmpty())   return@withContext expandOcrRelations(expandGroups(vectorResults.take(maxResults)))
@@ -73,13 +79,13 @@ class HybridRetriever(
                         chunk
                     }
                 }
-                val ranked = scores.entries
+                val sorted = scores.entries
                     .sortedWith(
                         compareByDescending<Map.Entry<String, Float>> { it.value }
                             .thenByDescending { chunkMap[it.key]?.vectorScore ?: 0f }
                             .thenByDescending { chunkMap[it.key]?.lexicalScore ?: 0f }
                     )
-                    .take(maxResults)
+                val ranked = diversifyByDocument(sorted, maxResults) { chunkMap[it.key]?.docId ?: "" }
                     .mapNotNull { (id, score) -> chunkMap[id]?.copy(score = score) }
                 expandOcrRelations(expandGroups(ranked))
             } catch (e: Exception) {
@@ -87,6 +93,20 @@ class HybridRetriever(
                 emptyList()
             }
         }
+
+    /** Surfaces which documents each retrieval side draws from, and chunks lacking embeddings. */
+    private suspend fun logRetrievalDiagnostics(vector: List<RetrievedChunk>, lexical: List<RetrievedChunk>) {
+        try {
+            println("[$TAG] vector docs=${vector.groupingBy { it.fileName }.eachCount()} " +
+                "lexical docs=${lexical.groupingBy { it.fileName }.eachCount()}")
+            if (vector.isEmpty()) println("[$TAG] WARNING: vector search returned nothing; relying on lexical only")
+            documentDao.getChunkEmbeddingStats().filter { it.missingEmbeddings > 0 }.forEach {
+                println("[$TAG] WARNING: ${it.fileName} has ${it.missingEmbeddings}/${it.total} chunks without embeddings")
+            }
+        } catch (e: Exception) {
+            println("[$TAG] diagnostics failed: ${e.message}")
+        }
+    }
 
     suspend fun retrieveVector(query: String, maxResults: Int = 5, collectionId: String? = null): List<RetrievedChunk> =
         withContext(Dispatchers.IO) {
@@ -128,17 +148,18 @@ class HybridRetriever(
             try {
                 val sanitized = query.sanitizeForFts()
                 if (sanitized.isBlank()) return@withContext emptyList()
-                val candidateLimit = maxResults * 6
+                val candidateLimit = maxOf(maxResults * 6, MIN_LEXICAL_CANDIDATES)
                 val chunks = if (collectionId.isNullOrEmpty() || collectionId == "all")
                     documentDao.searchChunksFts(sanitized, candidateLimit)
                 else documentDao.searchChunksFtsForCollection(sanitized, collectionId, candidateLimit)
                 val terms = FtsQueryBuilder.terms(query)
-                chunks.asSequence()
-                    .distinctBy { it.id }
-                    .map { it to lexicalScore(query, terms, it) }
+                val distinct = chunks.distinctBy { it.id }
+                val termWeights = termWeights(terms, distinct)
+                val scored = distinct
+                    .map { it to lexicalScore(query, terms, it, termWeights) }
                     .filter { it.second > 0f }
                     .sortedByDescending { it.second }
-                    .take(maxResults)
+                diversifyByDocument(scored, maxResults) { it.first.docId }
                     .mapIndexed { rank, (chunk, lexicalScore) ->
                     RetrievedChunk(
                         chunk.id, chunk.docId, chunk.fileName, chunk.chunkIndex, chunk.content,
@@ -263,7 +284,47 @@ class HybridRetriever(
 
     private data class FusionWeights(val vector: Float, val lexical: Float)
 
-    private fun lexicalScore(originalQuery: String, terms: List<String>, chunk: ChunkEntity): Float {
+    /**
+     * IDF-style weight per term over the candidate set: rare terms (e.g. "shock") count more
+     * than ubiquitous ones. A term present in every candidate weighs 1.0.
+     */
+    private fun termWeights(terms: List<String>, candidates: List<ChunkEntity>): Map<String, Float> {
+        val n = candidates.size
+        if (n == 0) return emptyMap()
+        val lowered = candidates.map { it.content.lowercase() }
+        return terms.associateWith { term ->
+            val df = lowered.count { it.contains(term) }
+            (kotlin.math.ln(1.0 + (n + 1.0) / (df + 0.5)) / kotlin.math.ln(2.0)).toFloat()
+        }
+    }
+
+    /**
+     * Takes the top [limit] items in rank order, but lets no single document exceed
+     * [MAX_SINGLE_DOC_SHARE] of the list while other documents have candidates. Overflow
+     * items fill any remaining slots, so single-document collections are unaffected.
+     */
+    private fun <T> diversifyByDocument(sorted: List<T>, limit: Int, docOf: (T) -> String): List<T> {
+        if (sorted.size <= 1 || limit <= 0) return sorted.take(limit)
+        val cap = kotlin.math.ceil(limit * MAX_SINGLE_DOC_SHARE).toInt().coerceAtLeast(1)
+        val counts = mutableMapOf<String, Int>()
+        val picked = mutableListOf<T>()
+        val overflow = mutableListOf<T>()
+        for (item in sorted) {
+            if (picked.size >= limit) break
+            val doc = docOf(item)
+            val c = counts[doc] ?: 0
+            if (c < cap) { picked.add(item); counts[doc] = c + 1 } else overflow.add(item)
+        }
+        for (item in overflow) { if (picked.size >= limit) break; picked.add(item) }
+        return picked.sortedBy { sorted.indexOf(it) }
+    }
+
+    private fun lexicalScore(
+        originalQuery: String,
+        terms: List<String>,
+        chunk: ChunkEntity,
+        weights: Map<String, Float> = emptyMap()
+    ): Float {
         val content = chunk.content.lowercase()
         val path = chunk.hierarchyPath.lowercase()
         val file = chunk.fileName.lowercase()
@@ -271,8 +332,9 @@ class HybridRetriever(
         var score = 0f
 
         terms.forEach { term ->
-            if (content.contains(term)) score += 3f
-            if (path.contains(term)) score += 1.5f
+            val w = weights[term] ?: 1f
+            if (content.contains(term)) score += 3f * w
+            if (path.contains(term)) score += 1.5f * w
             if (file.contains(term)) score += 0.5f
         }
 
